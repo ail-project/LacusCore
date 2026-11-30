@@ -6,12 +6,11 @@ import logging
 import os
 import select
 import subprocess
-import sys
 import time
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from tempfile import gettempdir
 
@@ -20,9 +19,6 @@ from redis import Redis
 from .helpers import SessionStatus, SessionMetadata
 from .session import Session, SessionManager
 from .session_store import SessionMetadataStore
-
-if sys.version_info >= (3, 11):
-    from datetime import UTC
 
 
 @dataclass
@@ -161,10 +157,7 @@ class XpraSessionManager(SessionManager):
         :return: XpraSession describing the running xpra process and its
             internal transport details.
         """
-        if sys.version_info >= (3, 11):
-            created_at = datetime.now(UTC)
-        else:
-            created_at = datetime.utcnow()
+        created_at = datetime.now(UTC)
 
         expires_at = created_at + timedelta(seconds=ttl)
 
@@ -193,6 +186,7 @@ class XpraSessionManager(SessionManager):
         ]
 
         xpra_proc: subprocess.Popen[bytes] | None = None
+        display_num = ''
         try:
             read_fd, write_fd = os.pipe()
             try:
@@ -214,11 +208,7 @@ class XpraSessionManager(SessionManager):
                 display_pipe = select.poll()
                 display_pipe.register(read_fd, select.POLLIN)
                 if not display_pipe.poll(30_000):
-                    raise RuntimeError(
-                        'xpra did not write a display number within 30 s. '
-                        'Check that xpra is correctly installed and that all required '
-                        'system libraries (e.g. python3-gi) are available.'
-                    )
+                    raise RuntimeError('xpra did not write a display number within 30s.')
                 display_num = os.read(read_fd, 64).decode('utf-8').strip()
             finally:
                 os.close(read_fd)
@@ -226,7 +216,7 @@ class XpraSessionManager(SessionManager):
             if not display_num:
                 raise RuntimeError('Failed to read allocated display from xpra')
             if not self._wait_for_socket_creation(socket_path):
-                raise RuntimeError(f'xpra did not create its unix socket at {socket_path} within 10 s')
+                raise RuntimeError(f'xpra did not create its unix socket at {socket_path} within 10s')
 
             session = XpraSession(
                 created_at=created_at,
@@ -359,19 +349,11 @@ class XpraSessionManager(SessionManager):
             except (TypeError, ValueError):
                 pass
 
-            if sys.version_info >= (3, 11):
-                session = self.restore_session(
-                    created_at=datetime.fromtimestamp(created_at_ts, UTC),
-                    expires_at=datetime.fromtimestamp(expires_at_ts, UTC),
-                    backend_metadata=record.backend_metadata,
-                )
-            else:
-                session = self.restore_session(
-                    created_at=datetime.utcfromtimestamp(created_at_ts),
-                    expires_at=datetime.utcfromtimestamp(expires_at_ts),
-                    backend_metadata=record.backend_metadata,
-                )
-
+            session = self.restore_session(
+                created_at=datetime.fromtimestamp(created_at_ts, UTC),
+                expires_at=datetime.fromtimestamp(expires_at_ts, UTC),
+                backend_metadata=record.backend_metadata,
+            )
             try:
                 self.stop_session(session, uuid, metadata, status=SessionStatus.EXPIRED, expire_seconds=60)
             except Exception as e:  # pragma: no cover - defensive
