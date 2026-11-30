@@ -168,7 +168,6 @@ class XpraSessionManager(SessionManager):
 
         expires_at = created_at + timedelta(seconds=ttl)
 
-        read_fd, write_fd = os.pipe()
         socket_path = self.socket_dir / f'{session_name}.sock'
         if socket_path.exists():
             # NOTE: if the socket exists, we probably want to stop the session
@@ -191,111 +190,72 @@ class XpraSessionManager(SessionManager):
             '--max-size=1920x1080',
             f'--bind={socket_path}',
             f'--session-name={session_name}',
-            f'--displayfd={write_fd}',
         ]
 
+        xpra_proc: subprocess.Popen[bytes] | None = None
         try:
-            xpra_proc = subprocess.Popen(
-                cmd,
-                pass_fds=(write_fd,),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=self._build_clean_env(),
+            read_fd, write_fd = os.pipe()
+            try:
+                try:
+                    # Let xpra's stderr reach the service log.
+                    xpra_proc = subprocess.Popen(
+                        [*cmd, f'--displayfd={write_fd}'],
+                        pass_fds=(write_fd,),
+                        stdout=subprocess.DEVNULL,
+                        env=self._build_clean_env(),
+                    )
+                except FileNotFoundError as e:
+                    msg = f"xpra command not found: {self.xpra_command} ({e})"
+                    self.master_logger.error(msg)
+                    raise RuntimeError(msg) from e
+                finally:
+                    os.close(write_fd)
+
+                display_pipe = select.poll()
+                display_pipe.register(read_fd, select.POLLIN)
+                if not display_pipe.poll(30_000):
+                    raise RuntimeError(
+                        'xpra did not write a display number within 30 s. '
+                        'Check that xpra is correctly installed and that all required '
+                        'system libraries (e.g. python3-gi) are available.'
+                    )
+                display_num = os.read(read_fd, 64).decode('utf-8').strip()
+            finally:
+                os.close(read_fd)
+
+            if not display_num:
+                raise RuntimeError('Failed to read allocated display from xpra')
+            if not self._wait_for_socket_creation(socket_path):
+                raise RuntimeError(f'xpra did not create its unix socket at {socket_path} within 10 s')
+
+            session = XpraSession(
+                created_at=created_at,
+                expires_at=expires_at,
+                display=f':{display_num}',
+                socket_path=socket_path,
             )
-        except FileNotFoundError as e:
-            os.close(write_fd)
-            os.close(read_fd)
-            msg = f"xpra command not found: {self.xpra_command} ({e})"
-            self.master_logger.error(msg)
-            raise RuntimeError(msg) from e
+            metadata: SessionMetadata = {
+                'status': int(SessionStatus.STARTING),
+                'backend_type': self.backend_type,
+                'created_at': int(session.created_at.timestamp()),
+                'expires_at': int(session.expires_at.timestamp()),
+            }
 
-        os.close(write_fd)
-
-        # Wait up to 30 s for xpra to write the display number.
-        # Without a timeout, a misconfigured xpra would block the thread forever.
-        ready, _, _ = select.select([read_fd], [], [], 30)
-        if not ready:
-            os.close(read_fd)
-            raise RuntimeError(
-                'xpra did not write a display number within 30 s. '
-                'Check that xpra is correctly installed and that all required '
-                'system libraries (e.g. python3-gi) are available.'
-            )
-
-        # Read the allocated display number from xpra.
-        # xpra writes the display number (e.g., "14\n") to the fd.
-        display_bytes = os.read(read_fd, 64)
-        os.close(read_fd)
-
-        if not display_bytes:
-            stderr_output = ""
-            if xpra_proc.stderr is not None:
+            backend_metadata = self.serialize_backend_metadata(session)
+            self.session_store.write(session_name, metadata, backend_metadata, expire_seconds=3600)
+        except BaseException:
+            if xpra_proc is not None:
                 try:
-                    # Give xpra a brief moment to exit and flush stderr.
-                    xpra_proc.wait(timeout=5)
-                except Exception:
-                    # Ignore wait errors; we are already failing startup.
-                    pass
-                try:
-                    stderr_output = xpra_proc.stderr.read() or ""
-                except Exception:
-                    stderr_output = ""
-
-            msg = "Failed to read allocated display from xpra"
-            if stderr_output:
-                # Log the full stderr but only attach the tail to the
-                # exception message to keep it concise.
-                self.master_logger.error("xpra failed to start. Command: %s; stderr: %s", cmd, stderr_output)
-                last_line = stderr_output.strip().splitlines()[-1]
-                msg = f"{msg}: {last_line}"
-            else:
-                self.master_logger.error("xpra failed to start. Command: %s; no stderr output.", cmd)
-
-            raise RuntimeError(msg)
-
-        display_num = display_bytes.decode('utf-8').strip()
-        if not display_num:
-            self.master_logger.error("xpra returned empty display string. Command: %s", cmd)
-            raise RuntimeError("Failed to read allocated display from xpra")
-
-        display = f":{display_num}"
-
-        if not self._wait_for_socket_creation(socket_path):
-            stderr_output = ""
-            if xpra_proc.stderr is not None:
-                try:
-                    if xpra_proc.poll() is not None:
-                        stderr_output = xpra_proc.stderr.read() or ""
-                except Exception:
-                    stderr_output = ""
-
-            msg = f'xpra did not create its unix socket at {socket_path} within 10 s'
-            if stderr_output:
-                self.master_logger.error("xpra failed to create socket. Command: %s; stderr: %s", cmd, stderr_output)
-                last_line = stderr_output.strip().splitlines()[-1]
-                msg = f'{msg}: {last_line}'
-            else:
-                self.master_logger.error("xpra did not create socket %s in time. Command: %s", socket_path, cmd)
-            raise RuntimeError(msg)
-
-        session = XpraSession(
-            created_at=created_at,
-            expires_at=expires_at,
-            display=display,
-            socket_path=socket_path,
-        )
-
-        metadata: SessionMetadata = {
-            'status': int(SessionStatus.STARTING),
-            'backend_type': self.backend_type,
-            'created_at': int(session.created_at.timestamp()),
-            'expires_at': int(session.expires_at.timestamp()),
-        }
-
-        backend_metadata = self.serialize_backend_metadata(session)
-        self.session_store.write(session_name, metadata, backend_metadata, expire_seconds=3600)
-
+                    xpra_proc.terminate()
+                    try:
+                        xpra_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        xpra_proc.kill()
+                        xpra_proc.wait()
+                except OSError as e:
+                    self.master_logger.warning('Unable to stop xpra after failed startup: %s', e)
+                self._cleanup_socket_path(socket_path)
+            raise
         return session, metadata, backend_metadata
 
     def serialize_backend_metadata(self, session: Session) -> dict[str, str]:
