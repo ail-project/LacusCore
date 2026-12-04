@@ -55,7 +55,6 @@ class XpraSessionManager(SessionManager):
         'LC_ALL',
         'LC_CTYPE',
         'LOGNAME',
-        'PATH',
         'TMPDIR',
         'TZ',
         'USER',
@@ -86,7 +85,9 @@ class XpraSessionManager(SessionManager):
 
     def _build_clean_env(self, extra_env: Mapping[str, str] | None=None) -> dict[str, str]:
         env = {
-            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            # xpra is installed systemwide, lacuscore is in a virtualenv
+            # if we use the PATH of the venv, xpra python modules fail to import.
+            'PATH': '/usr/bin:/bin',
             'HOME': os.environ.get('HOME', str(Path.home())),
             'LANG': os.environ.get('LANG', 'C.UTF-8'),
         }
@@ -98,7 +99,6 @@ class XpraSessionManager(SessionManager):
 
         if extra_env:
             env.update(extra_env)
-
         return env
 
     def _cleanup_socket_path(self, socket_path: Path) -> None:
@@ -181,7 +181,9 @@ class XpraSessionManager(SessionManager):
             '--printing=no',
             '--clipboard=no',
             '--max-size=1920x1080',
-            '--http-origin=any'
+            '--http-origin=any',
+            '--resize-display=1920x1080',
+            '--dpi=100',
             f'--bind={socket_path}',
             f'--session-name={session_name}',
         ]
