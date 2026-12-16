@@ -36,9 +36,11 @@ from playwrightcapture import (Capture, PlaywrightCaptureException, InvalidPlayw
 from pydantic import ValidationError
 from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import DataError
+from redis.exceptions import DataError, WatchError
 
 from . import task_logger
+from .actions import PageActions
+from .interactive import InteractiveSession, SessionAborted
 from .helpers import (
     LacusCoreException,
     LacusCoreLogAdapter, CaptureError, RetryCapture,
@@ -181,6 +183,7 @@ class LacusCore():
                 allow_tracking: bool=False,
                 headless: bool=True,
                 remote_headfull: bool=False,
+                interactive: bool=False,
                 max_retries: int | None=None,
                 init_script: str | None=None,
                 force: bool=False,
@@ -220,6 +223,7 @@ class LacusCore():
                 allow_tracking: bool=False,
                 headless: bool=True,
                 remote_headfull: bool=False,
+                interactive: bool=False,
                 max_retries: int | None=None,
                 init_script: str | None=None,
                 force: bool=False,
@@ -259,6 +263,7 @@ class LacusCore():
         :param with_video: If True, PlaywrightCapture will capture a video of the capture
         :param with_trusted_timestamps: If True, PlaywrightCapture will trigger calls to a remote timestamp service. For that to work, this class must have been initialized with tt_settings. See RFC3161 for details: https://www.rfc-editor.org/rfc/rfc3161
         :param allow_tracking: If True, PlaywrightCapture will attempt to click through the cookie banners. It is totally dependent on the framework used on the website.
+        :param interactive: Keep this page open for programmatic commands until finish, abort or expiry.
         :param remote_headfull: If True, the capture will be handled as a remote headfull session.
         :param headless: Whether to run the browser in headless mode. WARNING: requires to run in a graphical environment.
         :param max_retries: The maximum anount of retries for this capture
@@ -273,6 +278,8 @@ class LacusCore():
         :return: UUID, reference to the capture for later use
         """
         if not settings:
+            if interactive and remote_headfull:
+                raise CaptureSettingsError('Programmatic and remote desktop sessions are mutually exclusive.')
             settings = {'depth': depth, 'rendered_hostname_only': rendered_hostname_only,
                         'url': url, 'document_name': document_name, 'document': document,
                         'browser': browser, 'device_name': device_name,
@@ -288,7 +295,7 @@ class LacusCore():
                         'with_video': with_video,
                         'with_trusted_timestamps': with_trusted_timestamps,
                         'allow_tracking': allow_tracking,
-                        'uuid': uuid,
+                        'uuid': uuid, 'interactive': interactive,
                         # Quietly force it to false if remote headed is not allowed.
                         'remote_headfull': remote_headfull if self.remote_headed_allowed else False,
                         'final_wait': final_wait,
@@ -306,12 +313,19 @@ class LacusCore():
             to_enqueue = settings
 
         hash_query = hashlib.sha512(pickle.dumps(to_enqueue)).hexdigest()
+        if to_enqueue.interactive:
+            # No shared UUIDs or replay of browser side effects, even with settings=.
+            force = True
+            uuid = None
+            to_enqueue = to_enqueue.model_copy(update={'max_retries': 0, 'uuid': None})
+            if not self.headed_allowed:
+                to_enqueue.headless = True
         if not force:
             if (existing_uuid := self.redis.get(f'lacus:query_hash:{hash_query}')):
                 if isinstance(existing_uuid, bytes):
                     return existing_uuid.decode()
                 return existing_uuid
-        if uuid:
+        if uuid and not self.redis.exists(InteractiveSession(self.redis, uuid).key):
             # Make sure we do not already have a capture with that UUID
             if self.get_capture_status(uuid) == CaptureStatus.UNKNOWN:
                 perma_uuid = uuid
@@ -336,7 +350,10 @@ class LacusCore():
             recapture_interval = 60
 
         p = self.redis.pipeline()
-        p.set(f'lacus:query_hash:{hash_query}', perma_uuid, nx=True, ex=recapture_interval)
+        if to_enqueue.interactive:
+            InteractiveSession(self.redis, perma_uuid).create(p, self.max_capture_time * 100)
+        else:
+            p.set(f'lacus:query_hash:{hash_query}', perma_uuid, nx=True, ex=recapture_interval)
         p.hset(f'lacus:capture_settings:{perma_uuid}', mapping=to_enqueue.redis_dump())
         p.expire(f'lacus:capture_settings:{perma_uuid}', self.max_capture_time * 100)
         p.zadd('lacus:to_capture', {perma_uuid: priority if priority is not None else 0})
@@ -381,7 +398,7 @@ class LacusCore():
         :return: The capture, decoded or not.
         """
         to_return: CaptureResponse = {'status': CaptureStatus.UNKNOWN}
-        if self.redis.zscore('lacus:to_capture', uuid):
+        if self.redis.zscore('lacus:to_capture', uuid) is not None:
             to_return['status'] = CaptureStatus.QUEUED
         elif self.redis.zscore('lacus:ongoing', uuid) is not None:
             to_return['status'] = CaptureStatus.ONGOING
@@ -446,6 +463,91 @@ class LacusCore():
             timeout_expired(initialize_timeout, logger, 'Initializing took too long.')
             logger.warning(f'Initializing the context for {capture.initial_url} took longer than the allowed initialization timeout ({init_timeout}s)')
             raise RetryCapture(f'Initializing the context for {capture.initial_url} took longer than the allowed initialization timeout ({init_timeout}s)') from e
+
+    async def _validate_destination(self, url: str, logger: LacusCoreLogAdapter) -> None:
+        """Apply the same public destination check to enqueue and live navigation."""
+        splitted_url = urlsplit(url)
+        if splitted_url.netloc:
+            if splitted_url.hostname and splitted_url.hostname.split('.')[-1] not in ['onion', 'i2p']:
+                ips_to_check = []
+                # check if the hostname is an IP
+                bin_ip = b''
+                try:
+                    bin_ip = socket.inet_pton(socket.AF_INET6, splitted_url.hostname)
+                except OSError:
+                    # not an IPV6
+                    pass
+                try:
+                    bin_ip = socket.inet_aton(splitted_url.hostname)
+                except OSError:
+                    # not an IPV4
+                    pass
+                if bin_ip:
+                    ips_to_check.append(ip_address(bin_ip))
+                else:
+                    # not an IP, try resolving
+                    try:
+                        ips_to_check = await self.__get_ips(logger, splitted_url.hostname)
+                    except DNSTimeout as e:
+                        # for a timeout, we do not want to retry, as it is likely to timeout again
+                        raise CaptureError(f'DNS Timeout for "{splitted_url.hostname}": {e}') from e
+                    except Exception as e:
+                        raise CaptureError(f'Issue with hostname resolution ({splitted_url.hostname}): {e}. Full URL: "{url}".') from e
+                if not ips_to_check:
+                    logger.debug(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{url}".')
+                    raise RetryCapture(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{url}".')
+                for ip in ips_to_check:
+                    if not ip.is_global:
+                        raise CaptureError(f'Capturing ressources on private IPs ({ip}) is disabled.')
+        else:
+            raise CaptureError(f'Unable to find hostname or IP in the query: "{url}".')
+
+    def abort_interactive(self, session: InteractiveSession) -> None:
+        """Abort an active page, or cancel a queued job without taking a worker slot."""
+        session.request_abort()
+        uuid = session.uuid
+        with self.redis.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch('lacus:to_capture')
+                    if pipe.zscore('lacus:to_capture', uuid) is None:
+                        # The worker already owns this UUID and observes the abort flag.
+                        return
+                    pipe.multi()
+                    pipe.zrem('lacus:to_capture', uuid)
+                    pipe.delete(f'lacus:capture_settings:{uuid}')
+                    self._store_capture_response(pipe, uuid, {'error': 'Interactive session aborted.'})
+                    session.close(pipe, 'aborted', self.expire_results)
+                    pipe.execute()
+                    return
+                except WatchError:
+                    continue
+
+    async def _run_interactive_capture(self, session: InteractiveSession, settings: CaptureSettings,
+                                       logger: LacusCoreLogAdapter) -> CaptureResponse:
+        async def validate_url(url: str) -> None:
+            if self.only_global_lookups and not settings.proxy:
+                try:
+                    await self._validate_destination(url, logger)
+                except (CaptureError, RetryCapture) as exc:
+                    raise ValueError(str(exc)) from exc
+
+        async def capture_page() -> CaptureResponse:
+            async with Capture(loglevel=self.master_logger.getEffectiveLevel(), uuid=session.uuid,
+                               capture_settings=settings, tt_settings=self.tt_settings,
+                               only_global_lookup=self.only_global_lookups) as capture:
+                await self._initialize_capture_context(capture, logger)
+                page = await capture.setup_page_capture()
+                actions = PageActions(page, validate_url)
+                await capture.open_page(page)
+                await session.serve(actions)
+                page.set_default_timeout(capture.capture_timeout * 1000)
+                return cast(CaptureResponse, await capture.capture_page(
+                    page=page, current_page_only=True, max_depth_capture_time=self.max_capture_time))
+            raise CaptureError('Interactive capture ended unexpectedly.')
+
+        lifetime = min(self.max_capture_time, settings.general_timeout_in_sec or 300)
+        return await session.run(lifetime, capture_page)
 
     async def _run_remote_headfull_capture(self, *, uuid: str, to_capture: CaptureSettings,
                                            stats_pipeline: Any, today: str) -> tuple[CaptureResponse, bool]:
@@ -658,6 +760,8 @@ class LacusCore():
         today = date.today().isoformat()
 
         retry = False
+        interactive: InteractiveSession | None = None
+        terminal_status = 'error'
         try:
             result: CaptureResponse = {}
             _to_capture_b = self.redis.hgetall(f'lacus:capture_settings:{uuid}')
@@ -671,8 +775,10 @@ class LacusCore():
             except ValidationError as e:
                 logger.warning(f'Settings invalid: {e}')
                 raise CaptureSettingsError('Invalid settings', e) from e
-            # NOTE: never retry remote headfull captures
-            if to_capture.remote_headfull:
+            if to_capture.interactive:
+                interactive = InteractiveSession(self.redis, uuid)
+            # Never replay a session whose actions may already have taken effect.
+            if to_capture.remote_headfull or interactive:
                 max_retries = 0
             else:
                 # If the class is initialized with max_retries below the one provided in the settings, we use the lowest value
@@ -731,42 +837,23 @@ class LacusCore():
 
             if self.only_global_lookups and not to_capture.proxy and splitted_url.scheme not in ['data', 'file']:
                 # not relevant if we also have a proxy, or the thing to capture is a data URI or a file on disk
-                if splitted_url.netloc:
-                    if splitted_url.hostname and splitted_url.hostname.split('.')[-1] not in ['onion', 'i2p']:
-                        ips_to_check = []
-                        # check if the hostname is an IP
-                        bin_ip = b''
-                        try:
-                            bin_ip = socket.inet_pton(socket.AF_INET6, splitted_url.hostname)
-                        except OSError:
-                            # not an IPV6
-                            pass
-                        try:
-                            bin_ip = socket.inet_aton(splitted_url.hostname)
-                        except OSError:
-                            # not an IPV4
-                            pass
-                        if bin_ip:
-                            ips_to_check.append(ip_address(bin_ip))
-                        else:
-                            # not an IP, try resolving
-                            try:
-                                ips_to_check = await self.__get_ips(logger, splitted_url.hostname)
-                            except DNSTimeout as e:
-                                # for a timeout, we do not want to retry, as it is likely to timeout again
-                                raise CaptureError(f'DNS Timeout for "{splitted_url.hostname}": {e}') from e
-                            except Exception as e:
-                                raise CaptureError(f'Issue with hostname resolution ({splitted_url.hostname}): {e}. Full URL: "{to_capture.url}".') from e
-                        if not ips_to_check:
-                            logger.debug(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{to_capture.url}".')
-                            raise RetryCapture(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{to_capture.url}".')
-                        for ip in ips_to_check:
-                            if not ip.is_global:
-                                raise CaptureError(f'Capturing ressources on private IPs ({ip}) is disabled.')
-                else:
-                    raise CaptureError(f'Unable to find hostname or IP in the query: "{to_capture.url}".')
+                await self._validate_destination(to_capture.url, logger)
 
-            if to_capture.remote_headfull:
+            if interactive:
+                stats_pipeline.sadd(f'stats:{today}:captures', to_capture.url)
+                try:
+                    result = await self._run_interactive_capture(interactive, to_capture, logger)
+                    terminal_status = 'error' if result.get('error') else 'stopped'
+                except SessionAborted:
+                    terminal_status = 'aborted'
+                    raise CaptureError('Interactive session aborted.')
+                except TimeoutError:
+                    terminal_status = 'expired'
+                    raise CaptureError('Interactive session expired.')
+                except asyncio.CancelledError:
+                    raise CaptureError('Interactive capture cancelled.')
+                should_retry = False
+            elif to_capture.remote_headfull:
                 # NOTE: should_retry not used in the case of a remote headfull session.
                 result, should_retry = await self._run_remote_headfull_capture(
                     uuid=uuid,
@@ -870,6 +957,8 @@ class LacusCore():
                             logger.warning('Got no result at all for the capture.')
                             result = {'error': 'No result at all for the capture, Playwright failed.'}
                             self._store_capture_response(p, uuid, result)
+                        if interactive:
+                            interactive.close(p, terminal_status, self.expire_results)
                         p.delete(f'lacus:capture_settings:{uuid}')
                         p.zrem('lacus:ongoing', uuid)
                         p.execute()
@@ -883,6 +972,8 @@ class LacusCore():
                     p = self.redis.pipeline()
                     p.delete(f'lacus:capture_settings:{uuid}')
                     p.zrem('lacus:ongoing', uuid)
+                    if interactive:
+                        interactive.close(p, 'error', self.expire_results)
                     result = {'error': "Unable to store the result of the capture in redis (probably a huge download)."}
                     self._store_capture_response(p, uuid, result)
                     p.execute()
@@ -1033,6 +1124,9 @@ class LacusCore():
         logger.warning(f'Clearing capture: {reason}')
         result: CaptureResponse = {'error': reason}
         p = self.redis.pipeline()
+        session = InteractiveSession(self.redis, uuid)
+        if session.metadata():
+            session.close(p, 'error', self.expire_results)
         self._store_capture_response(p, uuid, result)
         p.delete(f'lacus:capture_settings:{uuid}')
         p.zrem('lacus:ongoing', uuid)

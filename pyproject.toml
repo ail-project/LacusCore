@@ -1,6 +1,6 @@
 [project]
 name = "lacuscore"
-version = "1.28.8"
+version = "1.28.9.dev0"
 description = "Core of Lacus, usable as a module"
 authors = [
     {name="Raphaël Vinot", email="raphael.vinot@circl.lu"}
@@ -19,7 +19,7 @@ dependencies = [
     "dnspython (>=2.9.0,<3.0.0)",
     "pydantic (>=2.14.4)",
     "typing-extensions (>=4.12.2,<5.0.0) ; python_version < \"3.12\"",
-    "lookyloo-models (>=0.5.0)"
+    "lookyloo-models (>=0.5.6.dev0)"
 ]
 
 [project.urls]
@@ -52,3 +52,7 @@ pytest = "^9.2.0"
 [build-system]
 requires = ["poetry-core>=2.0"]
 build-backend = "poetry.core.masonry.api"
+
+# Local development until the interactive API dependencies are released.
+[tool.poetry.dependencies]
+lookyloo-models = {path = "../lookyloo-models", develop = true}
