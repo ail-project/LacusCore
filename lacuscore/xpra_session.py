@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import select
+import shutil
 import subprocess
 import time
 
@@ -72,7 +73,8 @@ class XpraSessionManager(SessionManager):
         self.master_logger = logging.getLogger(f'{self.__class__.__name__}')
         self.master_logger.setLevel(loglevel)
 
-        self.xpra_command = 'xpra'
+        # Locate the configured executable before stripping the venv from the child PATH.
+        self.xpra_command = shutil.which('xpra') or 'xpra'
 
         if runtime_dir := os.getenv('XDG_RUNTIME_DIR'):
             socket_dir = Path(runtime_dir) / 'lacus-xpra'
