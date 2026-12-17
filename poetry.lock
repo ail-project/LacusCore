@@ -1940,7 +1940,7 @@ optional = false
 python-versions = ">=3.11, <4"
 groups = ["main"]
 files = []
-develop = true
+develop = false
 
 [package.dependencies]
 dateparser = ">=1.5"
@@ -1951,8 +1951,10 @@ pydantic-extra-types = ">=2.11"
 ua-parser = {version = ">=1.0", extras = ["regex"]}
 
 [package.source]
-type = "directory"
-url = "../lookyloo-models"
+type = "git"
+url = "https://github.com/Terrtia/lookyloo-models.git"
+reference = "3ca29db12b5b6b42ab5b1e1e3b1f020174886906"
+resolved_reference = "3ca29db12b5b6b42ab5b1e1e3b1f020174886906"
 
 [[package]]
 name = "lxml"
@@ -4540,4 +4542,4 @@ docs = ["Sphinx"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "42b2317c1ce4a11b56b04694afd659564cee1e6a63914497fa0b64d55cffa6f7"
+content-hash = "dbd51e8beff35a5b982614debd56ce4417b6113159b8b509955f864a3f4913a4"
