@@ -30,15 +30,17 @@ and `max_capture_time`. Startup and finalization count against this deadline.
 Every interactive job gets a fresh UUID, no automatic retries and depth zero.
 
 The web process uses `InteractiveSession(redis, uuid)` to read `metadata()`,
-send a validated command through `execute(command)` or call `request_finish()`.
+send an `InteractiveBatch` through `execute(batch)` or call `request_finish()`.
 Use `core.abort_interactive(session)` to cancel an active or queued job.
 These are trusted internal calls. Keep the Redis socket private and enforce
 ownership at the HTTP boundary. The synchronous execute call waits for a
 correlated result. Run it outside the worker event loop.
 
-The worker processes a FIFO list with up to 32 queued actions. Atomic Valkey
-operations reject duplicate IDs and new commands after finish. The worker
-drains accepted commands before taking a final snapshot of the current page.
+The worker processes up to 32 queued batches in FIFO order. Each batch contains
+1–32 commands. Valkey reserves all command IDs together and rejects duplicates
+or submissions after finish. PlaywrightCapture executes each batch on the live
+page, stopping at the first failure. The worker returns completed results with
+the failed index when applicable and drains accepted batches before finalizing.
 Aborting interrupts outstanding waits. Transient replies expire after 30
 seconds, and terminal metadata expires with the saved capture. Check
 `get_capture(uuid)` for the final results or error.

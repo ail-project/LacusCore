@@ -8,12 +8,11 @@ from base64 import b64encode
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
-from lookyloo_models import InteractiveAction, interactive_action
-from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
+from lookyloo_models import InteractiveBatch
+from playwrightcapture import BatchError, PageActions
 from redis import Redis
 from redis.client import Pipeline
 
-from .actions import PageActions
 
 _T = TypeVar('_T')
 
@@ -28,14 +27,17 @@ class SessionAborted(Exception):
     pass
 
 
-# Check state, reserve the command ID and append atomically with respect to
+# Check state, reserve every ID and append one batch atomically with respect to
 # finish/abort and concurrent requests handled by other web server processes.
 _SUBMIT = """
 local state = redis.call('HGET', KEYS[1], 'status')
 if state ~= 'ready' then return 'Session is not ready' end
 if redis.call('LLEN', KEYS[2]) >= 32 then return 'Queue full' end
-if redis.call('SADD', KEYS[3], ARGV[1]) == 0 then return 'Duplicate command ID' end
-redis.call('RPUSH', KEYS[2], ARGV[2])
+for i = 2, #ARGV do
+    if redis.call('SISMEMBER', KEYS[3], ARGV[i]) == 1 then return 'Duplicate command ID' end
+end
+redis.call('SADD', KEYS[3], unpack(ARGV, 2))
+redis.call('RPUSH', KEYS[2], ARGV[1])
 local ttl = redis.call('PTTL', KEYS[1])
 redis.call('PEXPIRE', KEYS[2], ttl)
 redis.call('PEXPIRE', KEYS[3], ttl)
@@ -91,22 +93,23 @@ class InteractiveSession:
         pipe.hset(self.key, 'status', status)
         pipe.expire(self.key, ttl)
 
-    def execute(self, action: InteractiveAction) -> dict[str, Any]:
-        """Web process only. The timeout includes time waiting in the FIFO."""
-        timeout = action.timeout_ms / 1000
-        message = json.dumps([time.time() + timeout, action.model_dump(mode='json', exclude_none=True)])
-        error = self.redis.execute_command("EVAL", _SUBMIT, 3, self.key, self.queue, self.seen, action.command_id, message)
+    def execute(self, batch: InteractiveBatch) -> dict[str, Any]:
+        """Web process only. The batch deadline includes time waiting in the FIFO."""
+        timeout = batch.deadline_ms / 1000
+        message = json.dumps([time.time() + timeout, batch.model_dump(mode='json', exclude_none=True)])
+        ids = [command.command_id for command in batch.commands]
+        error = self.redis.execute_command("EVAL", _SUBMIT, 3, self.key, self.queue, self.seen, message, *ids)
         if error:
             raise InteractiveError(error.decode())
         # Leave time for the worker to return its timeout error. Never resubmit.
         deadline = time.monotonic() + timeout + 2
         while time.monotonic() < deadline:
-            reply = self.redis.blpop(f'{self.key}:result:{action.command_id}', timeout=1)
+            reply = self.redis.blpop(f'{self.key}:result:{ids[0]}', timeout=1)
             if reply:
                 return json.loads(reply[1])
             if self.redis.hget(self.key, 'status') not in (b'ready', b'finishing'):
                 raise InteractiveError('Session ended before a result was received')
-        raise InteractiveError('Command timed out, outcome unknown', 504)
+        raise InteractiveError('Batch timed out, outcome unknown', 504)
 
     async def serve(self, actions: PageActions) -> None:
         try:
@@ -127,27 +130,20 @@ class InteractiveSession:
             if self.redis.hget(self.key, 'status') == b'aborting':
                 raise SessionAborted()
             deadline, payload = json.loads(data)
-            command = interactive_action.validate_python(payload)
-            reply: dict[str, Any] = {'command_id': command.command_id, 'success': False}
+            batch = InteractiveBatch.model_validate(payload)
+            batch_id = batch.commands[0].command_id
+            reply: dict[str, Any] = {'batch_id': batch_id, 'success': True}
             try:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    raise TimeoutError
-                # Apply the deadline to Playwright itself as well as the Python task.
-                # A cancelled coroutine alone can leave a pending click in the driver.
-                actions.page.set_default_timeout(max(1, int(remaining * 1000)))
-                async with asyncio.timeout(remaining):
-                    value = await actions.run(command)
-                if isinstance(value, bytes):
-                    reply['encoding'] = 'base64'
-                    value = b64encode(value).decode('ascii')
-                reply.update(success=True, result=value)
-            except (TimeoutError, BrowserTimeout):
-                reply['error'] = 'Action timed out'
-                reply['timeout'] = True
-            except (ValueError, BrowserError) as exc:
-                reply['error'] = str(exc).partition('\n')[0][:512] or 'Browser action failed'
-            key = f'{self.key}:result:{command.command_id}'
+                results = await actions.execute_batch(batch, remaining=deadline - time.time())
+            except BatchError as exc:
+                results = exc.results
+                reply.update(success=False, failed_index=exc.failed_index, error=str(exc), timeout=exc.timed_out)
+            reply['results'] = [
+                {'encoding': 'base64', 'result': b64encode(value).decode('ascii')}
+                if isinstance(value, bytes) else {'result': value}
+                for value in results
+            ]
+            key = f'{self.key}:result:{batch_id}'
             with self.redis.pipeline() as pipe:
                 pipe.rpush(key, json.dumps(reply))
                 pipe.expire(key, 30)

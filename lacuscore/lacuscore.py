@@ -39,7 +39,6 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import DataError, WatchError
 
 from . import task_logger
-from .actions import PageActions
 from .interactive import InteractiveSession, SessionAborted
 from .helpers import (
     LacusCoreException,
@@ -538,7 +537,7 @@ class LacusCore():
                                only_global_lookup=self.only_global_lookups) as capture:
                 await self._initialize_capture_context(capture, logger)
                 page = await capture.setup_page_capture()
-                actions = PageActions(page, validate_url)
+                actions = capture.get_page_actions(page, validate_url)
                 await capture.open_page(page)
                 await session.serve(actions)
                 page.set_default_timeout(capture.capture_timeout * 1000)
