@@ -21,7 +21,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Any, overload, cast
 from collections.abc import AsyncIterator
 from uuid import uuid4
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, SplitResult
 
 from dns.resolver import Cache
 from dns.asyncresolver import Resolver
@@ -621,7 +621,7 @@ class LacusCore():
 
         raise CaptureError('Should never land there, but that capture failed badly.')
 
-    async def consume_queue(self, max_consume: int) -> AsyncIterator[Task[None]]:
+    async def consume_queue(self, max_consume: int, known_proxies_urls: list[str]) -> AsyncIterator[Task[None]]:
         """Trigger the capture for captures with the highest priority. Up to max_consume.
 
         :yield: Captures.
@@ -636,13 +636,46 @@ class LacusCore():
                 continue
             max_consume -= 1
             uuid: str = value[0][0].decode()
-            yield task_logger.create_task(self._capture(uuid), name=uuid,
+            yield task_logger.create_task(self._capture(uuid, known_proxies_urls), name=uuid,
                                           logger=LacusCoreLogAdapter(self.master_logger, {'uuid': uuid}),
                                           message='Capture raised an uncaught exception')
             # Make sur the task starts.
             await asyncio.sleep(0.1)
 
-    async def _capture(self, uuid: str) -> None:
+    async def check_public_url(self, splitted_url: SplitResult, logger: LacusCoreLogAdapter, original_url: str) -> None:
+        if splitted_url.hostname and splitted_url.hostname.split('.')[-1] not in ['onion', 'i2p']:
+            ips_to_check = []
+            # check if the hostname is an IP
+            bin_ip = b''
+            try:
+                bin_ip = socket.inet_pton(socket.AF_INET6, splitted_url.hostname)
+            except OSError:
+                # not an IPV6
+                pass
+            try:
+                bin_ip = socket.inet_aton(splitted_url.hostname)
+            except OSError:
+                # not an IPV4
+                pass
+            if bin_ip:
+                ips_to_check.append(ip_address(bin_ip))
+            else:
+                # not an IP, try resolving
+                try:
+                    ips_to_check = await self.__get_ips(logger, splitted_url.hostname)
+                except DNSTimeout as e:
+                    # for a timeout, we do not want to retry, as it is likely to timeout again
+                    raise CaptureError(f'DNS Timeout for "{splitted_url.hostname}": {e}') from e
+                except Exception as e:
+                    raise CaptureError(f'Issue with hostname resolution ({splitted_url.hostname}): {e}. Full URL: "{original_url}".') from e
+            if not ips_to_check:
+                logger.debug(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{original_url}".')
+                raise RetryCapture(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{original_url}".')
+            for ip in ips_to_check:
+                if not ip.is_global:
+                    raise CaptureError(f'Capturing ressources on private IPs ({ip}) is disabled.')
+
+    async def _capture(self, uuid: str, known_proxies_urls: list[str]) -> None:
         """Trigger a specific capture
 
         :param uuid: The UUID if the capture (given by enqueue)
@@ -697,6 +730,14 @@ class LacusCore():
             except Exception as e:
                 raise CaptureError(f'Invalid URL: {to_capture.url} - {e}') from e
 
+            if self.only_global_lookups and to_capture.proxy and to_capture.proxy != 'force_tor':
+                # check if the proxy provided by the user is allowed
+                if to_capture.proxy.server not in known_proxies_urls:
+                    try:
+                        await self.check_public_url(urlsplit(to_capture.proxy.server), logger=logger, original_url=to_capture.proxy.server)
+                    except LacusCoreException as e:
+                        raise CaptureError('Unable to use user-provided proxy (private IP).') from e
+
             if self.tor_proxy:
                 # NOTE: we can have a proxy set to the tor proxy *and* not have an onion
                 is_onion = (splitted_url.netloc and splitted_url.hostname and splitted_url.hostname.split('.')[-1] == 'onion')
@@ -732,37 +773,7 @@ class LacusCore():
             if self.only_global_lookups and not to_capture.proxy and splitted_url.scheme not in ['data', 'file']:
                 # not relevant if we also have a proxy, or the thing to capture is a data URI or a file on disk
                 if splitted_url.netloc:
-                    if splitted_url.hostname and splitted_url.hostname.split('.')[-1] not in ['onion', 'i2p']:
-                        ips_to_check = []
-                        # check if the hostname is an IP
-                        bin_ip = b''
-                        try:
-                            bin_ip = socket.inet_pton(socket.AF_INET6, splitted_url.hostname)
-                        except OSError:
-                            # not an IPV6
-                            pass
-                        try:
-                            bin_ip = socket.inet_aton(splitted_url.hostname)
-                        except OSError:
-                            # not an IPV4
-                            pass
-                        if bin_ip:
-                            ips_to_check.append(ip_address(bin_ip))
-                        else:
-                            # not an IP, try resolving
-                            try:
-                                ips_to_check = await self.__get_ips(logger, splitted_url.hostname)
-                            except DNSTimeout as e:
-                                # for a timeout, we do not want to retry, as it is likely to timeout again
-                                raise CaptureError(f'DNS Timeout for "{splitted_url.hostname}": {e}') from e
-                            except Exception as e:
-                                raise CaptureError(f'Issue with hostname resolution ({splitted_url.hostname}): {e}. Full URL: "{to_capture.url}".') from e
-                        if not ips_to_check:
-                            logger.debug(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{to_capture.url}".')
-                            raise RetryCapture(f'Unable to resolve "{splitted_url.hostname}" - Full URL: "{to_capture.url}".')
-                        for ip in ips_to_check:
-                            if not ip.is_global:
-                                raise CaptureError(f'Capturing ressources on private IPs ({ip}) is disabled.')
+                    await self.check_public_url(splitted_url, logger=logger, original_url=to_capture.url)
                 else:
                     raise CaptureError(f'Unable to find hostname or IP in the query: "{to_capture.url}".')
 
